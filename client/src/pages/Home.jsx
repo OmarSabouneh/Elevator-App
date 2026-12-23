@@ -6,6 +6,7 @@ import AdminNav from '../components/AdminNav';
 
 const ELEVATOR_TIMER_KEY = 'elevatorActiveUntil';
 const ELEVATOR_INDEFINITE_KEY = 'elevatorIndefinite';
+const ELEVATOR_INDEFINITE_UNTIL_KEY = 'elevatorIndefiniteUntil';
 
 function formatExpiry(iso) {
   if (!iso) return null;
@@ -39,6 +40,11 @@ export default function Home({ auth }) {
   const [busy, setBusy] = useState('');
   const [activeUntil, setActiveUntil] = useState(readStoredActiveUntil);
   const [indefinite, setIndefinite] = useState(() => sessionStorage.getItem(ELEVATOR_INDEFINITE_KEY) === 'true');
+  const [indefiniteUntil, setIndefiniteUntil] = useState(() => {
+    const saved = sessionStorage.getItem(ELEVATOR_INDEFINITE_UNTIL_KEY);
+    const n = saved ? Number(saved) : 0;
+    return n > Date.now() ? n : null;
+  });
   const [now, setNow] = useState(Date.now());
   const [pulseMs, setPulseMs] = useState(60000);
 
@@ -48,9 +54,39 @@ export default function Home({ auth }) {
   useEffect(() => {
     api.elevatorConfig().then((c) => {
       setPulseMs(c.pulseMs);
-      if (c.indefinite !== undefined) setIndefinite(c.indefinite);
+      if (c.indefinite !== undefined) {
+        setIndefinite(Boolean(c.indefinite));
+        sessionStorage.setItem(ELEVATOR_INDEFINITE_KEY, String(Boolean(c.indefinite)));
+      }
+      if (c.indefiniteUntil) {
+        setIndefiniteUntil(c.indefiniteUntil);
+        sessionStorage.setItem(ELEVATOR_INDEFINITE_UNTIL_KEY, String(c.indefiniteUntil));
+      } else {
+        setIndefiniteUntil(null);
+        sessionStorage.removeItem(ELEVATOR_INDEFINITE_UNTIL_KEY);
+      }
     }).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (indefinite && indefiniteUntil) {
+      const remaining = indefiniteUntil - Date.now();
+      if (remaining <= 0) {
+        setIndefinite(false);
+        setIndefiniteUntil(null);
+        sessionStorage.removeItem(ELEVATOR_INDEFINITE_KEY);
+        sessionStorage.removeItem(ELEVATOR_INDEFINITE_UNTIL_KEY);
+        return;
+      }
+      const timeoutId = setTimeout(() => {
+        setIndefinite(false);
+        setIndefiniteUntil(null);
+        sessionStorage.removeItem(ELEVATOR_INDEFINITE_KEY);
+        sessionStorage.removeItem(ELEVATOR_INDEFINITE_UNTIL_KEY);
+      }, remaining);
+      return () => clearTimeout(timeoutId);
+    }
+  }, [indefinite, indefiniteUntil]);
 
   useEffect(() => {
     if (indefinite || !elevatorActive) return;
@@ -78,13 +114,22 @@ export default function Home({ auth }) {
       if (res.indefinite) {
         setIndefinite(true);
         sessionStorage.setItem(ELEVATOR_INDEFINITE_KEY, 'true');
+        if (res.indefiniteUntil) {
+          setIndefiniteUntil(res.indefiniteUntil);
+          sessionStorage.setItem(ELEVATOR_INDEFINITE_UNTIL_KEY, String(res.indefiniteUntil));
+        } else {
+          setIndefiniteUntil(null);
+          sessionStorage.removeItem(ELEVATOR_INDEFINITE_UNTIL_KEY);
+        }
         sessionStorage.removeItem(ELEVATOR_TIMER_KEY);
         setActiveUntil(0);
       } else {
         setActiveUntil(res.activeUntil);
         sessionStorage.setItem(ELEVATOR_TIMER_KEY, String(res.activeUntil));
         sessionStorage.removeItem(ELEVATOR_INDEFINITE_KEY);
+        sessionStorage.removeItem(ELEVATOR_INDEFINITE_UNTIL_KEY);
         setIndefinite(false);
+        setIndefiniteUntil(null);
       }
       setNow(Date.now());
       setSuccess(res.message);

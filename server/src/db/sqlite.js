@@ -20,6 +20,10 @@ export async function initSqlite() {
   if (!userColumns.some((c) => c.name === 'username')) {
     db.exec('ALTER TABLE users ADD COLUMN username TEXT');
   }
+  const switchColumns = db.prepare('PRAGMA table_info(switch_state)').all();
+  if (!switchColumns.some((c) => c.name === 'indefinite_until')) {
+    db.exec('ALTER TABLE switch_state ADD COLUMN indefinite_until TEXT');
+  }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_access_logs_created_at ON access_logs(created_at)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_access_logs_user_id ON access_logs(user_id)');

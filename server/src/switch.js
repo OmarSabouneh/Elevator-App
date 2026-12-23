@@ -1,6 +1,6 @@
 /**
  * Controls the breaker/relay that enables elevator access.
- * SWITCH_TYPE: mock | http | shelly | tuya
+ * SWITCH_TYPE: mock | http | shelly | tuya | sonoff (or ewelink)
  *
  * Breaker state (indefinite mode, isOn) is persisted to the database
  * so it survives server restarts (e.g. Render free-tier spin-down).
@@ -13,7 +13,9 @@ const PULSE_MS = Number(process.env.ELEVATOR_PULSE_MS || 60000);
 const VERIFY_TIMEOUT_MS = Number(process.env.ELEVATOR_VERIFY_TIMEOUT_MS || 15000);
 
 let offTimer = null;
+let indefiniteTimer = null;
 let indefiniteMode = false;
+let indefiniteUntil = null;
 let isOn = false;
 let activeUntil = null;
 
@@ -21,11 +23,34 @@ export function getPulseMs() {
   return PULSE_MS;
 }
 
+function clearIndefiniteTimer() {
+  if (indefiniteTimer) {
+    clearTimeout(indefiniteTimer);
+    indefiniteTimer = null;
+  }
+}
+
+function scheduleIndefiniteTurnOff(delayMs) {
+  clearIndefiniteTimer();
+  indefiniteTimer = setTimeout(async () => {
+    indefiniteTimer = null;
+    indefiniteMode = false;
+    indefiniteUntil = null;
+    try {
+      await turnSwitchOff();
+    } catch (err) {
+      console.error('[switch] timed indefinite auto-off failed:', err.message);
+      await persistState();
+    }
+  }, delayMs);
+}
+
 async function persistState() {
   try {
+    const untilIso = indefiniteUntil ? new Date(indefiniteUntil).toISOString() : null;
     await execute(
-      'UPDATE switch_state SET indefinite = ?, is_on = ? WHERE id = 1',
-      [indefiniteMode ? 1 : 0, isOn ? 1 : 0]
+      'UPDATE switch_state SET indefinite = ?, is_on = ?, indefinite_until = ? WHERE id = 1',
+      [indefiniteMode ? 1 : 0, isOn ? 1 : 0, untilIso]
     );
   } catch (err) {
     console.error('[switch] failed to persist state:', err.message);
@@ -34,13 +59,42 @@ async function persistState() {
 
 export async function restoreSwitchState() {
   try {
-    const row = await queryOne('SELECT indefinite, is_on FROM switch_state WHERE id = 1');
+    const row = await queryOne('SELECT indefinite, is_on, indefinite_until FROM switch_state WHERE id = 1');
     if (!row) return;
 
     const wasIndefinite = Boolean(row.indefinite);
     const wasOn = Boolean(row.is_on);
+    const parsedUntil = row.indefinite_until ? new Date(row.indefinite_until).getTime() : null;
+    const validUntil = parsedUntil && Number.isFinite(parsedUntil) ? parsedUntil : null;
+
+    if (wasIndefinite && validUntil !== null) {
+      const remainingMs = validUntil - Date.now();
+      if (remainingMs > 0) {
+        indefiniteMode = true;
+        indefiniteUntil = validUntil;
+        scheduleIndefiniteTurnOff(remainingMs);
+        console.log(`[switch] restoring timed indefinite mode ON (${Math.ceil(remainingMs / 60000)}m remaining)`);
+        try {
+          await turnSwitchOn();
+        } catch (err) {
+          console.error('[switch] failed to restore timed breaker ON:', err.message);
+        }
+      } else {
+        console.log('[switch] timed indefinite mode expired while offline; turning breaker OFF');
+        indefiniteMode = false;
+        indefiniteUntil = null;
+        try {
+          await turnSwitchOff();
+        } catch (err) {
+          console.error('[switch] failed to turn off expired timed breaker:', err.message);
+          await persistState();
+        }
+      }
+      return;
+    }
 
     indefiniteMode = wasIndefinite;
+    indefiniteUntil = null;
 
     if (wasIndefinite) {
       console.log('[switch] restoring indefinite mode ON from persisted state');
@@ -100,6 +154,14 @@ export async function turnSwitchOn() {
       await persistState();
       return { ok: true, mode: 'tuya' };
     }
+    case 'sonoff':
+    case 'ewelink': {
+      const { setSonoffBreaker } = await import('./sonoff.js');
+      await setSonoffBreaker(true);
+      isOn = true;
+      await persistState();
+      return { ok: true, mode: SWITCH_TYPE };
+    }
     default:
       throw new Error(`Unknown SWITCH_TYPE: ${SWITCH_TYPE}`);
   }
@@ -137,6 +199,14 @@ export async function turnSwitchOff() {
       await persistState();
       return { ok: true, mode: 'tuya' };
     }
+    case 'sonoff':
+    case 'ewelink': {
+      const { setSonoffBreaker } = await import('./sonoff.js');
+      await setSonoffBreaker(false);
+      isOn = false;
+      await persistState();
+      return { ok: true, mode: SWITCH_TYPE };
+    }
     default:
       throw new Error(`Unknown SWITCH_TYPE: ${SWITCH_TYPE}`);
   }
@@ -147,6 +217,11 @@ async function verifyBreakerIsOn() {
     case 'tuya': {
       const { waitForTuyaSwitchOn } = await import('./tuya.js');
       return waitForTuyaSwitchOn(VERIFY_TIMEOUT_MS);
+    }
+    case 'sonoff':
+    case 'ewelink': {
+      const { waitForSonoffSwitchOn } = await import('./sonoff.js');
+      return waitForSonoffSwitchOn(VERIFY_TIMEOUT_MS);
     }
     case 'mock':
       return true;
@@ -185,7 +260,7 @@ export async function enableElevatorAccess() {
     } catch {
       /* ignore */
     }
-    throw new Error('Breaker did not turn on. Check that the device is online in Tuya.');
+    throw new Error(`Breaker did not turn on. Check that the device is online (${SWITCH_TYPE}).`);
   }
 
   const pulseMs = PULSE_MS;
@@ -196,7 +271,13 @@ export async function enableElevatorAccess() {
     activeUntil = null;
   }
 
-  return { pulseMs, activeUntil, indefinite: indefiniteMode, verified: true };
+  return {
+    pulseMs,
+    activeUntil,
+    indefinite: indefiniteMode,
+    indefiniteUntil: getIndefiniteUntil(),
+    verified: true,
+  };
 }
 
 /** @deprecated Use enableElevatorAccess — blocks for full pulse duration */
@@ -206,17 +287,34 @@ export async function pulseElevatorAccess() {
   return { pulseMs: result.pulseMs };
 }
 
-export async function setIndefiniteMode(on) {
-  indefiniteMode = Boolean(on);
-  if (indefiniteMode) {
+export async function setIndefiniteMode(on, durationMinutes = null) {
+  const enable = Boolean(on);
+  clearIndefiniteTimer();
+  activeUntil = null;
+
+  if (enable) {
     if (offTimer) {
       clearTimeout(offTimer);
       offTimer = null;
     }
-    activeUntil = null;
+    indefiniteMode = true;
+
+    if (durationMinutes !== null && durationMinutes !== undefined && durationMinutes !== '') {
+      const mins = Number(durationMinutes);
+      if (!Number.isFinite(mins) || mins <= 0 || mins > 24 * 60) {
+        throw new Error('Timer duration must be between 1 minute and 24 hours');
+      }
+      const delayMs = Math.round(mins * 60 * 1000);
+      indefiniteUntil = Date.now() + delayMs;
+      scheduleIndefiniteTurnOff(delayMs);
+    } else {
+      indefiniteUntil = null;
+    }
   } else {
-    activeUntil = null;
+    indefiniteMode = false;
+    indefiniteUntil = null;
   }
+
   await persistState();
   return indefiniteMode;
 }
@@ -225,8 +323,17 @@ export function isIndefiniteMode() {
   return indefiniteMode;
 }
 
+export function getIndefiniteUntil() {
+  return indefiniteMode ? indefiniteUntil : null;
+}
+
 export function getSwitchState() {
-  return { isOn, indefinite: indefiniteMode, activeUntil };
+  return {
+    isOn,
+    indefinite: indefiniteMode,
+    indefiniteUntil: indefiniteMode ? indefiniteUntil : null,
+    activeUntil,
+  };
 }
 
 let mockSwitchOnline = true;
@@ -259,6 +366,30 @@ export async function checkSwitchAvailability() {
         return {
           online: false,
           switchType: 'tuya',
+          error: err.message,
+          checkedAt: new Date().toISOString(),
+        };
+      }
+    }
+    case 'sonoff':
+    case 'ewelink': {
+      try {
+        const { checkSonoffDeviceOnline } = await import('./sonoff.js');
+        const info = await checkSonoffDeviceOnline();
+        return {
+          online: info.online,
+          switchType: SWITCH_TYPE,
+          deviceId: info.deviceId,
+          deviceName: info.name,
+          productModel: info.productModel,
+          channel: info.channel,
+          channelOn: info.channelOn,
+          checkedAt: new Date().toISOString(),
+        };
+      } catch (err) {
+        return {
+          online: false,
+          switchType: SWITCH_TYPE,
           error: err.message,
           checkedAt: new Date().toISOString(),
         };

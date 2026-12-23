@@ -6,13 +6,17 @@
     "dev": "node --watch src/index.js",
     "start": "node src/index.js",
     "tuya:info": "node scripts/tuya-info.mjs",
-    "tuya:test": "node scripts/tuya-test.mjs"
+    "tuya:test": "node scripts/tuya-test.mjs",
+    "sonoff:auth": "node scripts/sonoff-auth.mjs",
+    "sonoff:info": "node scripts/sonoff-info.mjs",
+    "sonoff:test": "node scripts/sonoff-test.mjs"
   },
   "dependencies": {
     "@tuya/tuya-connector-nodejs": "^2.1.2",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
+    "ewelink-api-next": "^1.0.4",
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.2",
     "pg": "^8.21.0",

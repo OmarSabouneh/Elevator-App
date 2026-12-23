@@ -2,7 +2,8 @@ export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS switch_state (
   id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
   indefinite BOOLEAN NOT NULL DEFAULT FALSE,
-  is_on BOOLEAN NOT NULL DEFAULT FALSE
+  is_on BOOLEAN NOT NULL DEFAULT FALSE,
+  indefinite_until TIMESTAMPTZ
 );
 
 INSERT INTO switch_state (id, indefinite, is_on) VALUES (1, FALSE, FALSE) ON CONFLICT (id) DO NOTHING;
@@ -70,7 +71,8 @@ export const SCHEMA_SQLITE = `
 CREATE TABLE IF NOT EXISTS switch_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   indefinite INTEGER NOT NULL DEFAULT 0,
-  is_on INTEGER NOT NULL DEFAULT 0
+  is_on INTEGER NOT NULL DEFAULT 0,
+  indefinite_until TEXT
 );
 
 INSERT OR IGNORE INTO switch_state (id, indefinite, is_on) VALUES (1, 0, 0);

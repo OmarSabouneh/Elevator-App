@@ -46,7 +46,13 @@ export const api = {
   activateSubscription: (id) =>
     request(`/admin/users/${id}/activate`, { method: 'POST' }),
   switchState: () => request('/switch/state'),
-  setIndefiniteSwitch: (on) => request('/switch/indefinite', { method: 'POST', body: JSON.stringify({ on }) }),
+  setIndefiniteSwitch: (on, durationMinutes = null) =>
+    request('/switch/indefinite', {
+      method: 'POST',
+      body: JSON.stringify(
+        on && durationMinutes ? { on: true, durationMinutes } : { on: Boolean(on) }
+      ),
+    }),
   setUserPermanent: (id) => request(`/admin/users/${id}/permanent`, { method: 'POST' }),
   setUserPassword: (id, password) => request(`/admin/users/${id}/password`, { method: 'POST', body: JSON.stringify({ password }) }),
   deleteUser: (id) => request(`/admin/users/${id}`, { method: 'DELETE' }),

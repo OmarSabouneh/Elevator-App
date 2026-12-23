@@ -30,6 +30,7 @@ import {
   turnSwitchOff,
   setIndefiniteMode,
   isIndefiniteMode,
+  getIndefiniteUntil,
   getSwitchState,
   restoreSwitchState,
   setMockSwitchOnline,
@@ -47,6 +48,10 @@ import {
   runSwitchCheck,
   getSwitchMonitorStatus,
 } from './switchMonitor.js';
+import {
+  createSonoffOAuthUrl,
+  exchangeSonoffOAuthCode,
+} from './sonoff.js';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -209,11 +214,12 @@ app.post('/api/elevator/call', authMiddleware, async (req, res) => {
       ok: true,
       verified: result.verified,
       message: indefinite
-        ? 'Breaker is on indefinitely.'
+        ? (result.indefiniteUntil ? 'Breaker is on (admin timer active).' : 'Breaker is on indefinitely.')
         : `Breaker is on for ${durationLabel}.`,
       pulseMs: result.pulseMs,
       activeUntil: result.activeUntil,
       indefinite,
+      indefiniteUntil: result.indefiniteUntil ?? null,
     });
   } catch (err) {
     console.error('Switch error:', err);
@@ -251,15 +257,31 @@ app.get('/api/switch/state', authMiddleware, adminMiddleware, (_req, res) => {
 
 app.post('/api/switch/indefinite', authMiddleware, adminMiddleware, async (req, res) => {
   try {
-    const { on } = req.body;
-    const enabled = await setIndefiniteMode(Boolean(on));
-    if (enabled) {
+    const { on, durationMinutes } = req.body;
+    const enable = Boolean(on);
+    if (enable) {
+      let parsedDuration = null;
+      if (durationMinutes !== undefined && durationMinutes !== null && durationMinutes !== '') {
+        parsedDuration = Number(durationMinutes);
+        if (!Number.isFinite(parsedDuration) || parsedDuration <= 0 || parsedDuration > 24 * 60) {
+          return res.status(400).json({ error: 'Timer duration must be between 1 and 1440 minutes' });
+        }
+      }
       await turnSwitchOn();
+      await setIndefiniteMode(true, parsedDuration);
       await logTurnOn(req.user.sub, 'switch_indefinite_on');
-      res.json({ ok: true, indefinite: true, state: 'on' });
+      const state = getSwitchState();
+      res.json({
+        ok: true,
+        indefinite: true,
+        state: 'on',
+        indefiniteUntil: state.indefiniteUntil,
+        durationMinutes: parsedDuration,
+      });
     } else {
+      await setIndefiniteMode(false);
       await turnSwitchOff();
-      res.json({ ok: true, indefinite: false, state: 'off' });
+      res.json({ ok: true, indefinite: false, state: 'off', indefiniteUntil: null });
     }
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -296,6 +318,61 @@ app.post('/api/switch/mock-online', authMiddleware, adminMiddleware, async (req,
     res.json({ ok: true, simulatedOnline: Boolean(online), result: checkResult });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Sonoff / eWeLink OAuth2 (optional if password login is disabled on app) ---
+
+function escapeHtml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function getSonoffRedirectUrl(req) {
+  if (process.env.EWELINK_REDIRECT_URL) {
+    return process.env.EWELINK_REDIRECT_URL.trim();
+  }
+  const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+  const host = (req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`).split(',')[0].trim();
+  return `${proto}://${host}/api/sonoff/oauth/callback`;
+}
+
+app.get('/api/admin/sonoff/auth-url', authMiddleware, adminMiddleware, async (req, res) => {
+  try {
+    const redirectUrl = getSonoffRedirectUrl(req);
+    const result = await createSonoffOAuthUrl(redirectUrl);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/sonoff/oauth/callback', async (req, res) => {
+  const { code, region, state } = req.query;
+  try {
+    const result = await exchangeSonoffOAuthCode({
+      code: typeof code === 'string' ? code : '',
+      region: typeof region === 'string' ? region : undefined,
+      state: typeof state === 'string' ? state : '',
+      redirectUrl: getSonoffRedirectUrl(req),
+    });
+    res.type('html').send(
+      `<!DOCTYPE html><html><body style="font-family:system-ui;max-width:520px;margin:3rem auto;padding:1rem">` +
+        `<h2>✅ Sonoff / eWeLink Connected</h2>` +
+        `<p>Region: <strong>${escapeHtml(result.region)}</strong></p>` +
+        `<p>Tokens are saved in the database. You can close this window and test the switch from the Admin Switch page.</p>` +
+        `</body></html>`
+    );
+  } catch (err) {
+    res.status(400).type('html').send(
+      `<!DOCTYPE html><html><body style="font-family:system-ui;max-width:520px;margin:3rem auto;padding:1rem">` +
+        `<h2>❌ Sonoff Authorization Failed</h2>` +
+        `<p>${escapeHtml(err.message)}</p>` +
+        `</body></html>`
+    );
   }
 });
 
@@ -579,7 +656,11 @@ app.post('/api/admin/users/:id/subscription', authMiddleware, adminMiddleware, a
 });
 
 app.get('/api/elevator/config', (_req, res) => {
-  res.json({ pulseMs: getPulseMs(), indefinite: isIndefiniteMode() });
+  res.json({
+    pulseMs: getPulseMs(),
+    indefinite: isIndefiniteMode(),
+    indefiniteUntil: getIndefiniteUntil(),
+  });
 });
 
 app.all(['/api/ping-db', '/api/db/ping'], async (_req, res) => {
@@ -603,6 +684,10 @@ app.get('/api/health', (_req, res) => {
     tuyaConfigured: Boolean(
       process.env.TUYA_ACCESS_ID && process.env.TUYA_ACCESS_SECRET && process.env.TUYA_DEVICE_ID
     ),
+    sonoffConfigured: Boolean(
+      process.env.EWELINK_APP_ID && process.env.EWELINK_APP_SECRET && process.env.EWELINK_DEVICE_ID
+    ),
+    sonoffChannel: Number(process.env.SONOFF_CHANNEL || 1),
     subscriptionDays: SUBSCRIPTION_DAYS,
     lastDbPing: pingInfo.lastPingTime,
     lastDbPingStatus: pingInfo.lastPingStatus,

@@ -25,6 +25,7 @@ export async function initPostgres() {
 
   try {
     await pool.query(SCHEMA_SQL);
+    await pool.query('ALTER TABLE switch_state ADD COLUMN IF NOT EXISTS indefinite_until TIMESTAMPTZ');
     await pool.query('SELECT 1');
   } catch (err) {
     if (err.code === '28P01') {

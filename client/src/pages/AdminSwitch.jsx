@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api';
 import AdminNav from '../components/AdminNav';
@@ -10,8 +10,45 @@ import {
   unsubscribeFromPush,
 } from '../pushManager';
 
+const TIMER_OPTIONS = [
+  { minutes: 15, shortLabel: '15m', label: '15 min' },
+  { minutes: 30, shortLabel: '30m', label: '30 min' },
+  { minutes: 60, shortLabel: '1h', label: '1 hr' },
+  { minutes: 120, shortLabel: '2h', label: '2 hrs' },
+  { minutes: 180, shortLabel: '3h', label: '3 hrs' },
+  { minutes: 240, shortLabel: '4h', label: '4 hrs' },
+  { minutes: 300, shortLabel: '5h', label: '5 hrs' },
+  { minutes: 360, shortLabel: '6h', label: '6 hrs' },
+  { minutes: 420, shortLabel: '7h', label: '7 hrs' },
+  { minutes: 480, shortLabel: '8h', label: '8 hrs' },
+  { minutes: 540, shortLabel: '9h', label: '9 hrs' },
+  { minutes: 600, shortLabel: '10h', label: '10 hrs' },
+  { minutes: 660, shortLabel: '11h', label: '11 hrs' },
+  { minutes: 720, shortLabel: '12h', label: '12 hrs' },
+];
+const DEFAULT_TIMER_INDEX = 2; // 1 hour
+
+function formatRemaining(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) {
+    return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatClockTime(timestampMs) {
+  return new Date(timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 export default function AdminSwitch() {
-  const [switchState, setSwitchState] = useState({ isOn: false, indefinite: false });
+  const [switchState, setSwitchState] = useState({ isOn: false, indefinite: false, indefiniteUntil: null });
+  const [timerMode, setTimerMode] = useState('timed'); // 'timed' | 'unlimited'
+  const [timerIndex, setTimerIndex] = useState(DEFAULT_TIMER_INDEX);
+  const [now, setNow] = useState(Date.now());
+  const hasSyncedModeRef = useRef(false);
   const [togglingSwitch, setTogglingSwitch] = useState(false);
   const [availability, setAvailability] = useState(null);
   const [checkingAvailability, setCheckingAvailability] = useState(false);
@@ -43,7 +80,15 @@ export default function AdminSwitch() {
   const loadSwitchState = useCallback(async () => {
     try {
       const res = await api.switchState();
-      if (res && res.state) setSwitchState(res.state);
+      if (res && res.state) {
+        setSwitchState(res.state);
+        if (!hasSyncedModeRef.current) {
+          hasSyncedModeRef.current = true;
+          if (res.state.indefinite) {
+            setTimerMode(res.state.indefiniteUntil ? 'timed' : 'unlimited');
+          }
+        }
+      }
     } catch {
       /* ignore */
     }
@@ -95,24 +140,70 @@ export default function AdminSwitch() {
     return () => clearInterval(interval);
   }, [loadSwitchState, loadAvailability, syncPushState]);
 
-  async function toggleIndefinite() {
+  useEffect(() => {
+    if (!switchState.indefinite || !switchState.indefiniteUntil) return;
+    setNow(Date.now());
+    const id = setInterval(() => {
+      const t = Date.now();
+      setNow(t);
+      if (t >= switchState.indefiniteUntil) {
+        loadSwitchState();
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [switchState.indefinite, switchState.indefiniteUntil, loadSwitchState]);
+
+  const selectedTimer = TIMER_OPTIONS[timerIndex] || TIMER_OPTIONS[DEFAULT_TIMER_INDEX];
+  const timedRemainingMs =
+    switchState.indefinite && switchState.indefiniteUntil
+      ? Math.max(0, switchState.indefiniteUntil - now)
+      : 0;
+
+  async function turnIndefiniteOn() {
     setTogglingSwitch(true);
     setError('');
     setSuccess('');
     try {
-      const turnOn = !switchState.indefinite;
-      const res = await api.setIndefiniteSwitch(turnOn);
+      const durationMinutes = timerMode === 'timed' ? selectedTimer.minutes : null;
+      const res = await api.setIndefiniteSwitch(true, durationMinutes);
       if (res && res.indefinite !== undefined) {
-        const isIndef = Boolean(res.indefinite);
-        setSwitchState({ ...switchState, indefinite: isIndef, isOn: res.state === 'on' });
+        setSwitchState({
+          ...switchState,
+          indefinite: true,
+          indefiniteUntil: res.indefiniteUntil ?? null,
+          isOn: res.state === 'on',
+        });
+        setNow(Date.now());
         setSuccess(
-          isIndef
-            ? 'Breaker is now locked ON indefinitely.'
-            : 'Indefinite mode disabled. Breaker is now OFF.'
+          durationMinutes
+            ? `Breaker is ON for ${selectedTimer.label} (turns off at ${formatClockTime(res.indefiniteUntil)}).`
+            : 'Breaker is now locked ON indefinitely (no timer).'
         );
       }
     } catch (err) {
-      setError(err.message || 'Failed to toggle breaker mode');
+      setError(err.message || 'Failed to turn breaker on');
+    } finally {
+      setTogglingSwitch(false);
+    }
+  }
+
+  async function turnIndefiniteOff() {
+    setTogglingSwitch(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await api.setIndefiniteSwitch(false);
+      if (res && res.indefinite !== undefined) {
+        setSwitchState({
+          ...switchState,
+          indefinite: false,
+          indefiniteUntil: null,
+          isOn: res.state === 'on',
+        });
+        setSuccess('Indefinite mode disabled. Breaker is now OFF.');
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to turn breaker off');
     } finally {
       setTogglingSwitch(false);
     }
@@ -219,35 +310,142 @@ export default function AdminSwitch() {
 
       {/* 1. Indefinite Breaker Control Card */}
       <div className="card" style={{ marginTop: '1rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.75rem', gap: '0.5rem' }}>
           <h2 style={{ color: 'var(--text)', fontSize: '1.05rem', margin: 0, fontWeight: 700 }}>
             ⚡ Indefinite Power (Keep On)
           </h2>
           <span
             className={`status-badge ${switchState.indefinite ? 'online' : 'checking'}`}
-            style={{ fontSize: '0.78rem' }}
+            style={{ fontSize: '0.78rem', whiteSpace: 'nowrap' }}
           >
-            {switchState.indefinite ? 'LOCKED ON' : 'AUTO-OFF TIMER'}
+            {switchState.indefinite
+              ? switchState.indefiniteUntil
+                ? `ON · ${formatRemaining(timedRemainingMs)}`
+                : 'LOCKED ON'
+              : 'AUTO-OFF TIMER'}
           </span>
         </div>
 
         <p style={{ color: 'var(--muted)', fontSize: '0.85rem', lineHeight: 1.45, marginBottom: '0.85rem' }}>
-          When <strong>Indefinite Mode</strong> is enabled, the elevator breaker stays powered continuously without timing out. Use this for moving furniture, elevator inspections, or emergency bypass.
+          Keep the elevator breaker powered continuously for moving furniture, inspections, or bypass — either with an automatic shutoff timer or without a timer.
         </p>
 
-        <button
-          type="button"
-          className={switchState.indefinite ? 'btn-ghost-danger' : 'btn-activate'}
-          onClick={toggleIndefinite}
-          disabled={togglingSwitch}
-          style={{ width: '100%', margin: 0 }}
-        >
-          {togglingSwitch
-            ? 'Updating breaker…'
-            : switchState.indefinite
-            ? '🛑 Turn Breaker Off (Disable Indefinite)'
-            : '⚡ Turn Breaker ON Indefinitely'}
-        </button>
+        {switchState.indefinite && (
+          <div className="indefinite-active-banner">
+            {switchState.indefiniteUntil ? (
+              <>
+                ⏱️ <strong>Timer active:</strong> {formatRemaining(timedRemainingMs)} remaining
+                {' '}(turns off at <strong>{formatClockTime(switchState.indefiniteUntil)}</strong>)
+              </>
+            ) : (
+              <>
+                ∞ <strong>Locked ON indefinitely</strong> — stays on until you turn it off manually.
+              </>
+            )}
+          </div>
+        )}
+
+        {/* 2-option mode selector */}
+        <div className="mode-toggle-group" role="tablist" aria-label="Indefinite power timer mode">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={timerMode === 'timed'}
+            className={`mode-toggle-btn${timerMode === 'timed' ? ' active' : ''}`}
+            onClick={() => setTimerMode('timed')}
+            disabled={togglingSwitch}
+          >
+            ⏱️ With Timer
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={timerMode === 'unlimited'}
+            className={`mode-toggle-btn${timerMode === 'unlimited' ? ' active' : ''}`}
+            onClick={() => setTimerMode('unlimited')}
+            disabled={togglingSwitch}
+          >
+            ∞ Without Timer
+          </button>
+        </div>
+
+        {timerMode === 'timed' ? (
+          <div className="timer-slider-box">
+            <div className="timer-slider-header">
+              <span className="timer-slider-label">Auto-off duration</span>
+              <span className="timer-slider-value">{selectedTimer.label}</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={TIMER_OPTIONS.length - 1}
+              step={1}
+              value={timerIndex}
+              onChange={(e) => setTimerIndex(Number(e.target.value))}
+              className="timer-slider"
+              aria-label="Timer duration"
+              disabled={togglingSwitch}
+            />
+            <div className="timer-slider-ticks">
+              {TIMER_OPTIONS.map((opt, idx) => (
+                <button
+                  key={opt.minutes}
+                  type="button"
+                  className={`timer-tick-btn${idx === timerIndex ? ' active' : ''}`}
+                  onClick={() => setTimerIndex(idx)}
+                  disabled={togglingSwitch}
+                >
+                  {opt.shortLabel}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div className="timer-unlimited-note">
+            No auto-off timer — the breaker will stay ON until you turn it off manually.
+          </div>
+        )}
+
+        {!switchState.indefinite ? (
+          <button
+            type="button"
+            className="btn-activate"
+            onClick={turnIndefiniteOn}
+            disabled={togglingSwitch}
+            style={{ width: '100%', margin: 0 }}
+          >
+            {togglingSwitch
+              ? 'Updating breaker…'
+              : timerMode === 'timed'
+              ? `⚡ Turn Breaker ON for ${selectedTimer.label}`
+              : '⚡ Turn Breaker ON Indefinitely'}
+          </button>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+            <button
+              type="button"
+              className="btn-activate"
+              onClick={turnIndefiniteOn}
+              disabled={togglingSwitch}
+              style={{ width: '100%', margin: 0 }}
+            >
+              {togglingSwitch
+                ? 'Updating breaker…'
+                : timerMode === 'timed'
+                ? `⏱️ ${switchState.indefiniteUntil ? 'Set' : 'Switch to'} Timer (${selectedTimer.label})`
+                : '∞ Switch to Without Timer (Keep On)'}
+            </button>
+            <button
+              type="button"
+              className="btn-ghost-danger"
+              onClick={turnIndefiniteOff}
+              disabled={togglingSwitch}
+              style={{ width: '100%', margin: 0 }}
+            >
+              {togglingSwitch ? 'Updating breaker…' : '🛑 Turn Breaker Off'}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* 2. Switch Availability & Live Status Card */}
