@@ -27,6 +27,31 @@ const TIMER_OPTIONS = [
   { minutes: 720, shortLabel: '12h', label: '12 hrs' },
 ];
 const DEFAULT_TIMER_INDEX = 2; // 1 hour
+const SAVED_TIMER_MINUTES_KEY = 'elevatorAdminIndefiniteTimerMinutes';
+
+function readSavedTimerIndex() {
+  try {
+    const saved = localStorage.getItem(SAVED_TIMER_MINUTES_KEY);
+    if (saved) {
+      const mins = Number(saved);
+      const idx = TIMER_OPTIONS.findIndex((opt) => opt.minutes === mins);
+      if (idx !== -1) return idx;
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return DEFAULT_TIMER_INDEX;
+}
+
+function saveTimerIndex(idx) {
+  const opt = TIMER_OPTIONS[idx];
+  if (!opt) return;
+  try {
+    localStorage.setItem(SAVED_TIMER_MINUTES_KEY, String(opt.minutes));
+  } catch {
+    /* ignore storage errors */
+  }
+}
 
 function formatRemaining(ms) {
   const totalSec = Math.max(0, Math.ceil(ms / 1000));
@@ -46,7 +71,7 @@ function formatClockTime(timestampMs) {
 export default function AdminSwitch() {
   const [switchState, setSwitchState] = useState({ isOn: false, indefinite: false, indefiniteUntil: null });
   const [timerMode, setTimerMode] = useState('timed'); // 'timed' | 'unlimited'
-  const [timerIndex, setTimerIndex] = useState(DEFAULT_TIMER_INDEX);
+  const [timerIndex, setTimerIndex] = useState(readSavedTimerIndex);
   const [now, setNow] = useState(Date.now());
   const hasSyncedModeRef = useRef(false);
   const [togglingSwitch, setTogglingSwitch] = useState(false);
@@ -154,6 +179,11 @@ export default function AdminSwitch() {
   }, [switchState.indefinite, switchState.indefiniteUntil, loadSwitchState]);
 
   const selectedTimer = TIMER_OPTIONS[timerIndex] || TIMER_OPTIONS[DEFAULT_TIMER_INDEX];
+
+  function handleSelectTimerIndex(idx) {
+    setTimerIndex(idx);
+    saveTimerIndex(idx);
+  }
   const timedRemainingMs =
     switchState.indefinite && switchState.indefiniteUntil
       ? Math.max(0, switchState.indefiniteUntil - now)
@@ -165,6 +195,9 @@ export default function AdminSwitch() {
     setSuccess('');
     try {
       const durationMinutes = timerMode === 'timed' ? selectedTimer.minutes : null;
+      if (durationMinutes) {
+        saveTimerIndex(timerIndex);
+      }
       const res = await api.setIndefiniteSwitch(true, durationMinutes);
       if (res && res.indefinite !== undefined) {
         setSwitchState({
@@ -381,7 +414,7 @@ export default function AdminSwitch() {
               max={TIMER_OPTIONS.length - 1}
               step={1}
               value={timerIndex}
-              onChange={(e) => setTimerIndex(Number(e.target.value))}
+              onChange={(e) => handleSelectTimerIndex(Number(e.target.value))}
               className="timer-slider"
               aria-label="Timer duration"
               disabled={togglingSwitch}
@@ -392,7 +425,7 @@ export default function AdminSwitch() {
                   key={opt.minutes}
                   type="button"
                   className={`timer-tick-btn${idx === timerIndex ? ' active' : ''}`}
-                  onClick={() => setTimerIndex(idx)}
+                  onClick={() => handleSelectTimerIndex(idx)}
                   disabled={togglingSwitch}
                 >
                   {opt.shortLabel}
